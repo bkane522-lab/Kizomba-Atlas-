@@ -1,6 +1,6 @@
 /* =========================================================
    KIZOMBA ATLAS — DISCOVERY COLLECTOR
-   v2.2 — EuroKizomba + DanceFestivalEvents / Mezink + Kizomba-World
+   v2.4 — OpenAgenda France + collecte progressive et diagnostic
 ========================================================= */
 
 function sendJson(res, status, data) {
@@ -165,21 +165,21 @@ function getSources() {
     );
   }
 
-  return parsed
-    .map((source) => ({
+  const sources = parsed.filter(source => source && typeof source === "object")
+    .map(source => ({
       name: clean(source.name, 200),
       url: validUrl(source.url),
-      platform: clean(
-        source.platform || "web",
-        50
-      ).toLowerCase(),
+      platform: clean(source.platform || "web", 50).toLowerCase(),
       enabled: source.enabled !== false
-    }))
-    .filter(
-      (source) =>
-        source.enabled &&
-        source.url
-    );
+    }));
+  const openAgendaConfig = sources.find(source => source.platform === "openagenda");
+  const existing = sources.filter(source => source.platform !== "openagenda" && source.enabled && source.url);
+  // Source publique intégrée automatiquement, sauf désactivation explicite.
+  const enabled = String(process.env.DISCOVERY_OPENAGENDA_ENABLED || "true").toLowerCase() !== "false";
+  if (enabled && (!openAgendaConfig || openAgendaConfig.enabled)) {
+    existing.push({name: "OpenAgenda France", url: OPENAGENDA_API, platform: "openagenda", enabled: true});
+  }
+  return existing;
 }
 
 /* =========================================================
@@ -199,7 +199,7 @@ async function fetchText(url) {
       method: "GET",
       headers: {
         "User-Agent":
-          "KizombaAtlasDiscovery/2.2",
+          "KizombaAtlasDiscovery/2.4",
         Accept:
           "text/html,application/xhtml+xml,*/*"
       },
@@ -472,9 +472,12 @@ function toIsoDate(
   );
 
   if (
-    Number.isNaN(
-      date.getTime()
-    )
+    Number.isNaN(date.getTime()) ||
+    date.getUTCFullYear() !== Number(year) ||
+    date.getUTCMonth() + 1 !== Number(month) ||
+    date.getUTCDate() !== Number(day) ||
+    date.getUTCHours() !== Number(hour) ||
+    date.getUTCMinutes() !== Number(minute)
   ) {
     return null;
   }
@@ -1919,6 +1922,10 @@ async function sendToIngest(payload) {
     );
   }
 
+  if (result.ok !== true || !Object.prototype.hasOwnProperty.call(result, "candidate")
+      || (result.candidate !== null && (!result.candidate || typeof result.candidate !== "object" || Array.isArray(result.candidate)))) {
+    throw new Error("Ingest : réponse inattendue, insertion non confirmée.");
+  }
   return result;
 }
 
@@ -2019,6 +2026,8 @@ function addPreview(
     event_name:
       event.event_name,
 
+    source_url: event.source_url,
+
     date_text:
       event.date_text,
 
@@ -2073,24 +2082,7 @@ async function processEuroKizomba(
   report.event_links_found +=
     links.length;
 
-  const maxItems =
-    Math.max(
-      1,
-      Math.min(
-        Number(
-          process.env
-            .DISCOVERY_MAX_ITEMS_PER_FEED ||
-          5
-        ),
-        20
-      )
-    );
-
-  const selected =
-    links.slice(
-      0,
-      maxItems
-    );
+  const { selected, batch } = collectBatch(links, report);
 
   report.events_selected +=
     selected.length;
@@ -2108,8 +2100,11 @@ async function processEuroKizomba(
     selected:
       selected.length,
 
-    sent:
-      0,
+    sent: 0,
+    inserted: 0,
+    duplicates: 0,
+    previewed: 0,
+    batch,
 
     errors:
       0
@@ -2139,21 +2134,7 @@ async function processEuroKizomba(
               "EuroKizomba — contrôle manuel obligatoire avant publication."
             );
 
-          await sendToIngest(
-            payload
-          );
-
-          report.items_sent +=
-            1;
-
-          sourceReport.sent +=
-            1;
-
-          addPreview(
-            report,
-            source,
-            event
-          );
+          await recordCandidate(report, sourceReport, source, event, payload);
 
         } catch (
           error
@@ -2203,24 +2184,7 @@ async function processMezink(
   report.event_links_found +=
     events.length;
 
-  const maxItems =
-    Math.max(
-      1,
-      Math.min(
-        Number(
-          process.env
-            .DISCOVERY_MAX_ITEMS_PER_FEED ||
-          5
-        ),
-        20
-      )
-    );
-
-  const selected =
-    events.slice(
-      0,
-      maxItems
-    );
+  const { selected, batch } = collectBatch(events, report);
 
   report.events_selected +=
     selected.length;
@@ -2238,8 +2202,11 @@ async function processMezink(
     selected:
       selected.length,
 
-    sent:
-      0,
+    sent: 0,
+    inserted: 0,
+    duplicates: 0,
+    previewed: 0,
+    batch,
 
     errors:
       0
@@ -2258,21 +2225,7 @@ async function processMezink(
               "DanceFestivalEvents / Mezink — contrôle manuel obligatoire avant publication."
             );
 
-          await sendToIngest(
-            payload
-          );
-
-          report.items_sent +=
-            1;
-
-          sourceReport.sent +=
-            1;
-
-          addPreview(
-            report,
-            source,
-            event
-          );
+          await recordCandidate(report, sourceReport, source, event, payload);
 
         } catch (
           error
@@ -2304,6 +2257,45 @@ async function processMezink(
 }
 
 /* =========================================================
+   DIAGNOSTIC ET SÉLECTION PROGRESSIVE — v2.3
+========================================================= */
+
+function collectBatch(items, report) {
+  const configured = Number(process.env.DISCOVERY_MAX_ITEMS_PER_FEED || 5);
+  const limit = Number.isFinite(configured)
+    ? Math.max(1, Math.min(20, Math.floor(configured)))
+    : 5;
+  const pages = Math.max(1, Math.ceil(items.length / limit));
+  // Stable pendant une journée UTC, sans stockage ni requête supplémentaire.
+  // Une collecte ultérieure peut ainsi explorer d'autres lots.
+  const day = Math.floor(Date.now() / 86400000);
+  const index = report.batch_index === null ? day % pages : report.batch_index;
+  const selected = index < pages ? items.slice(index * limit, (index + 1) * limit) : [];
+  return { selected, batch: { index, pages, limit } };
+}
+
+async function recordCandidate(report, sourceReport, source, event, payload) {
+  if (report.dry_run) {
+    report.items_previewed += 1;
+    sourceReport.previewed += 1;
+    addPreview(report, source, event);
+    return;
+  }
+  const result = await sendToIngest(payload);
+  // sent et items_sent restent rétrocompatibles : requêtes acceptées.
+  report.items_sent += 1;
+  sourceReport.sent += 1;
+  if (result.candidate === null) {
+    report.duplicates += 1;
+    sourceReport.duplicates += 1;
+  } else {
+    report.items_inserted += 1;
+    sourceReport.inserted += 1;
+  }
+  addPreview(report, source, event);
+}
+
+/* =========================================================
    PROCESS KIZOMBA WORLD
 ========================================================= */
 
@@ -2325,24 +2317,7 @@ async function processKizombaWorld(
   report.event_links_found +=
     events.length;
 
-  const maxItems =
-    Math.max(
-      1,
-      Math.min(
-        Number(
-          process.env
-            .DISCOVERY_MAX_ITEMS_PER_FEED ||
-          5
-        ),
-        20
-      )
-    );
-
-  const selected =
-    events.slice(
-      0,
-      maxItems
-    );
+  const { selected, batch } = collectBatch(events, report);
 
   report.events_selected +=
     selected.length;
@@ -2360,8 +2335,11 @@ async function processKizombaWorld(
     selected:
       selected.length,
 
-    sent:
-      0,
+    sent: 0,
+    inserted: 0,
+    duplicates: 0,
+    previewed: 0,
+    batch,
 
     errors:
       0
@@ -2378,18 +2356,7 @@ async function processKizombaWorld(
               "Kizomba-World — source découverte automatique; vérifier les détails avant publication si données incomplètes."
             );
 
-          await sendToIngest(
-            payload
-          );
-
-          report.items_sent += 1;
-          sourceReport.sent += 1;
-
-          addPreview(
-            report,
-            source,
-            event
-          );
+          await recordCandidate(report, sourceReport, source, event, payload);
 
         } catch (error) {
           sourceReport.errors += 1;
@@ -2418,6 +2385,155 @@ async function processKizombaWorld(
 }
 
 /* =========================================================
+   OPENAGENDA — données ouvertes, complément France
+   API Explore officielle (aucune page Facebook parcourue).
+   Ne récupère ni coordonnées personnelles ni affiches.
+========================================================= */
+
+const OPENAGENDA_API = "https://public.opendatasoft.com/api/explore/v2.1/catalog/datasets/evenements-publics-openagenda/records";
+
+function openAgendaJson(value) {
+  if (typeof value !== "string") return value;
+  try { return JSON.parse(value); } catch { return null; }
+}
+
+function openAgendaDate(value) {
+  if (typeof value !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) return null;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? new Date(time).toISOString() : null;
+}
+
+function openAgendaOccurrence(row, now) {
+  const timings = openAgendaJson(row.timings);
+  const candidates = Array.isArray(timings) && timings.length
+    ? timings : [{begin: row.firstdate_begin, end: row.firstdate_end}];
+  const future = candidates
+    .map(t => ({start: openAgendaDate(t?.begin), end: openAgendaDate(t?.end)}))
+    .filter(t => t.start && t.end && t.end > t.start && Date.parse(t.start) >= now)
+    .sort((a,b) => a.start.localeCompare(b.start));
+  return future[0] || null;
+}
+
+function parseOpenAgendaRecord(row, now = Date.now()) {
+  if (!row || row.location_countrycode !== "FR") return {reason: "hors_france"};
+  const status = openAgendaJson(row.status);
+  if (!status || Number(status.id) !== 1) return {reason: "statut_non_programme"};
+  const mode = openAgendaJson(row.attendancemode);
+  if (mode && Number(mode.id) !== 1 && Number(mode.id) !== 3) return {reason: "en_ligne"};
+  const title = clean(row.title_fr, 300);
+  const description = clean(htmlToText(row.description_fr), 1000);
+  const keywords = Array.isArray(row.keywords_fr) ? row.keywords_fr.join(" ") : clean(row.keywords_fr, 1000);
+  const styles = detectStyles([title, description, keywords].join(" "));
+  const relevant = styles.some(s => ["Kizomba", "Urban Kiz", "Semba", "Tarraxo", "SBK"].includes(s));
+  if (!relevant) return {reason: "style_non_confirme"};
+  const slot = openAgendaOccurrence(row, now);
+  if (!slot) return {reason: "aucune_occurrence_future"};
+  const city = clean(row.location_city, 200);
+  const address = clean(row.location_address, 500);
+  const venue = clean(row.location_name, 300);
+  const uid = clean(row.uid, 100);
+  const url = validUrl(row.canonicalurl);
+  if (!title || !uid || !city || !address || !url) return {reason: "donnees_incompletes"};
+  const canonical = new URL(url);
+  if (canonical.protocol !== "https:" || !["openagenda.com", "www.openagenda.com"].includes(canonical.hostname)) {
+    return {reason: "lien_source_non_valide"};
+  }
+  const origin = clean(row.originagenda_title, 200);
+  return {
+    event: {
+      event_name: title,
+      source_url: url,
+      source_post_id: uid + ":" + slot.start,
+      source_image_url: null,
+      description: [description, "Source : OpenAgenda" + (origin ? " — " + origin : "") + ".",
+        openAgendaDate(row.updatedat) ? "Mise à jour source : " + openAgendaDate(row.updatedat).slice(0,10) + "." : ""].filter(Boolean).join(" "),
+      source_text: description,
+      date_text: slot.start,
+      starts_at: slot.start,
+      ends_at: slot.end,
+      city,
+      region: clean(row.location_region, 200),
+      country: "France",
+      address,
+      venue_name: venue,
+      organizer_name: "",
+      event_type: detectEventType(title + " " + description),
+      styles,
+      ticket_url: url, // lien de référence, pas une billetterie vérifiée
+      origin_agenda: origin,
+      source_updated_at: openAgendaDate(row.updatedat)
+    }
+  };
+}
+
+async function processOpenAgenda(source, report) {
+  const url = new URL(OPENAGENDA_API);
+  url.searchParams.set("select", [
+    "uid","canonicalurl","title_fr","description_fr","keywords_fr","updatedat",
+    "firstdate_begin","firstdate_end","lastdate_end","timings","location_name",
+    "location_address","location_city","location_region","location_countrycode",
+    "originagenda_title","status","attendancemode"
+  ].join(","));
+  // Les mots-clés du fournisseur sont une présélection : les correspondances
+  // approximatives sont rejetées côté Atlas avant toute insertion.
+  url.searchParams.set("where",
+    'location_countrycode = "FR" AND lastdate_end >= now() AND (' +
+    ["kizomba","urban kiz","urbankiz","semba","tarraxo","tarraxinha","sbk"]
+      .map(term => 'search(title_fr,description_fr,keywords_fr,"' + term + '")').join(" OR ") + ')');
+  url.searchParams.set("order_by", "updatedat DESC");
+  url.searchParams.set("limit", "100");
+
+  const response = JSON.parse(await fetchText(url.toString()));
+  if (!response || !Array.isArray(response.results) || !Number.isFinite(response.total_count)) {
+    throw new Error("OpenAgenda : réponse API inattendue.");
+  }
+  const now = Date.now();
+  const events = [];
+  const rejected = {};
+  const seen = new Set();
+  for (const row of response.results) {
+    const parsed = parseOpenAgendaRecord(row, now);
+    if (!parsed.event) {
+      rejected[parsed.reason] = (rejected[parsed.reason] || 0) + 1;
+    } else if (!seen.has(parsed.event.source_post_id)) {
+      seen.add(parsed.event.source_post_id);
+      events.push(parsed.event);
+    } else {
+      rejected.doublon_local = (rejected.doublon_local || 0) + 1;
+    }
+  }
+  const {selected, batch} = collectBatch(events, report);
+  report.event_links_found += events.length;
+  report.events_selected += selected.length;
+  const sourceReport = {
+    source: source.name, platform: source.platform,
+    status: events.length ? "ok" : "no_results",
+    provider_total: response.total_count, scanned: response.results.length,
+    found: events.length, selected: selected.length,
+    rejected, batch, sent: 0, inserted: 0, duplicates: 0, previewed: 0, errors: 0,
+    truncated: response.total_count > response.results.length
+  };
+  for (const event of selected) {
+    try {
+      const payload = buildPayload(source, event,
+        "Source : OpenAgenda — " + (event.origin_agenda || "agenda public") +
+        ". Licence Ouverte. Lien de référence : " + event.source_url +
+        ". " + (event.source_updated_at ? "Dernière mise à jour source : " + event.source_updated_at + ". " : "") +
+        "Affiche non importée ; organiser une publication sociale uniquement avec un visuel autorisé.");
+      payload.source_post_id = event.source_post_id;
+      payload.ends_at = event.ends_at;
+      payload.source_image_url = null;
+      await recordCandidate(report, sourceReport, source, event, payload);
+    } catch (error) {
+      sourceReport.errors += 1;
+      report.errors.push({source: source.platform, event_url: event.source_url, error: error.message});
+    }
+  }
+  report.source_reports.push(sourceReport);
+}
+
+/* =========================================================
    HANDLER
 ========================================================= */
 
@@ -2440,13 +2556,14 @@ module.exports =
             "Kizomba Atlas Discovery Collector",
 
           version:
-            "2.2-KIZOMBA-WORLD",
+            "2.4-SMART-DISCOVERY",
 
           sources_supported:
             [
               "eurokizomba",
               "mezink",
-              "kizomba-world"
+              "kizomba-world",
+              "openagenda"
             ],
 
           message:
@@ -2491,18 +2608,33 @@ module.exports =
     }
 
     try {
-      const sources =
-        getSources();
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const filter = typeof body.platform === "string" ? body.platform.trim().toLowerCase() : "";
+      const configured = getSources();
+      const sources = filter ? configured.filter(source => source.platform === filter) : configured;
+      if (filter && sources.length === 0) {
+        return sendJson(res, 400, { ok: false, error: "Source active introuvable." });
+      }
+      const batchIndex = body.batch_index === undefined ? null : body.batch_index;
+      if (batchIndex !== null && (!Number.isSafeInteger(batchIndex) || batchIndex < 0)) {
+        return sendJson(res, 400, { ok: false, error: "batch_index doit être un entier positif ou nul." });
+      }
 
       const report = {
         ok:
           true,
 
         version:
-          "2.2-KIZOMBA-WORLD",
+          "2.4-SMART-DISCOVERY",
 
-        sources_configured:
-          sources.length,
+        dry_run: body.dry_run === true,
+        batch_index: batchIndex,
+        sources_configured: configured.length,
+        sources_selected: sources.length,
+        items_inserted: 0,
+        duplicates: 0,
+        items_previewed: 0,
+        sources_skipped: 0,
 
         sources_processed:
           0,
@@ -2531,6 +2663,22 @@ module.exports =
         of sources
       ) {
         try {
+          if (source.platform === "openagenda") {
+            await processOpenAgenda(source, report);
+            report.sources_processed += 1;
+            continue;
+          }
+          if (source.platform === "onlydance") {
+            report.sources_skipped += 1;
+            report.source_reports.push({
+              source: source.name,
+              platform: source.platform,
+              status: "paused",
+              reason: "Collecte suspendue : autorisation du fournisseur nécessaire.",
+              found: 0, selected: 0, sent: 0, inserted: 0, duplicates: 0, previewed: 0, errors: 0
+            });
+            continue;
+          }
           if (
             source.platform ===
               "eurokizomba" ||

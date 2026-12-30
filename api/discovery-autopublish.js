@@ -112,12 +112,14 @@ async function findDuplicate(cfg, candidate) {
   const targetDay = candidate.starts_at ? String(candidate.starts_at).slice(0, 10) : "";
 
   return rows.find((existing) => {
+    const existingDay = existing.starts_at ? String(existing.starts_at).slice(0, 10) : "";
+    // Un même lien peut annoncer plusieurs soirées à des dates différentes.
+    if (!targetDay || targetDay !== existingDay) return false;
     if (candidate.ticket_url && existing.ticket_url && existing.ticket_url === candidate.ticket_url) {
       return true;
     }
     const existingTitle = normalize(existing.title_fr || existing.title_en);
-    const existingDay = existing.starts_at ? String(existing.starts_at).slice(0, 10) : "";
-    return Boolean(existingTitle) && existingTitle === targetTitle && existingDay === targetDay;
+    return Boolean(existingTitle) && existingTitle === targetTitle;
   }) || null;
 }
 
